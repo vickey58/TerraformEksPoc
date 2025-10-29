@@ -1,0 +1,59 @@
+Spark on EKS - Two-Stage Deployment
+====================================
+
+Deployed: Wed Oct 29 19:24:47 IST 2025
+
+Infrastructure:
+  Cluster:        spark-cluster
+  Region:         us-east-1
+  VPC:            vpc-0cdda9f543085911a
+  S3 Bucket:      spark-eks-auto-spark-data-l88pqy2k
+  Node Role:      arn:aws:iam::487597635629:role/spark-eks-auto-eks-node-role
+
+Kubernetes:
+  Namespace:      spark-jobs
+  CronJob:        spark-csv-processor
+  ServiceAccount: spark-sa
+
+Quick Commands:
+===============
+
+Trigger Job:
+  ./trigger-spark-job.sh
+  OR
+  kubectl create job spark-job-$(date +%s) --from=cronjob/spark-csv-processor -n spark-jobs
+
+Monitor:
+  kubectl get jobs -n spark-jobs -w
+  kubectl logs -n spark-jobs -l app=spark-job -f
+  kubectl get pods -n spark-jobs
+
+Check Output:
+  aws s3 ls s3://spark-eks-auto-spark-data-l88pqy2k/output/
+  aws s3 cp s3://spark-eks-auto-spark-data-l88pqy2k/output/<filename> ./output.csv
+
+View Logs:
+  kubectl logs -n spark-jobs job/<job-name>
+
+Cleanup:
+  kubectl delete jobs -n spark-jobs --all
+  cd kubernetes && terraform destroy -auto-approve && cd ..
+  terraform destroy -auto-approve
+
+Cost Estimate:
+==============
+  EKS Control Plane: ~$73/month
+  EC2 (2x t2.small): ~$34/month
+  NAT Gateway:       ~$32/month
+  S3 + misc:         ~$3/month
+  -------------------------------
+  Total:             ~$142/month
+
+Notes:
+======
+- Jobs auto-cleanup after 5 minutes
+- CronJob is suspended (manual trigger only)
+- Spark uses apache/spark:3.5.0 image
+- No web server or ALB required
+- Costs only apply when infrastructure is running
+

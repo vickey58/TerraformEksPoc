@@ -1,0 +1,104 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spark-test-debug
+  namespace: spark-jobs
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      serviceAccountName: spark-sa
+      restartPolicy: Never
+      containers:
+      - name: debug
+        image: apache/spark:3.5.0
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -x
+          echo "=========================================="
+          echo "DEBUG TEST JOB"
+          echo "=========================================="
+          echo ""
+          echo "1. Environment Variables:"
+          env | sort
+          echo ""
+          echo "2. Check /app directory:"
+          ls -la /app/ || echo "/app not found"
+          echo ""
+          echo "3. Check if spark_job.py exists:"
+          if [ -f /app/spark_job.py ]; then
+            echo "✓ spark_job.py found"
+            echo "File size: $(wc -c < /app/spark_job.py) bytes"
+            echo "First 10 lines:"
+            head -10 /app/spark_job.py
+          else
+            echo "✗ spark_job.py NOT FOUND"
+            echo "Checking all mounts:"
+            mount | grep /app
+            find / -name "spark_job.py" 2>/dev/null || echo "File not found anywhere"
+          fi
+          echo ""
+          echo "4. Check Python:"
+          which python3
+          python3 --version
+          echo ""
+          echo "5. Check Java:"
+          which java
+          java -version 2>&1 | head -3
+          echo ""
+          echo "6. Check Spark:"
+          ls -la /opt/spark/bin/spark-submit
+          /opt/spark/bin/spark-submit --version 2>&1 | head -5
+          echo ""
+          echo "7. Check AWS credentials (IRSA):"
+          echo "AWS_ROLE_ARN: $AWS_ROLE_ARN"
+          echo "AWS_WEB_IDENTITY_TOKEN_FILE: $AWS_WEB_IDENTITY_TOKEN_FILE"
+          if [ -f "$AWS_WEB_IDENTITY_TOKEN_FILE" ]; then
+            echo "✓ Token file exists"
+            echo "Token file size: $(wc -c < $AWS_WEB_IDENTITY_TOKEN_FILE) bytes"
+          else
+            echo "✗ Token file NOT FOUND"
+          fi
+          echo ""
+          echo "8. Try simple Spark job:"
+          cat > /tmp/test.py << 'PYEOF'
+          from pyspark.sql import SparkSession
+          import sys
+          print("Creating Spark session...")
+          spark = SparkSession.builder.appName("Test").getOrCreate()
+          print("Spark version:", spark.version)
+          print("Success!")
+          spark.stop()
+          PYEOF
+          echo "Running simple Spark test..."
+          /opt/spark/bin/spark-submit /tmp/test.py || echo "Simple Spark test failed"
+          echo ""
+          echo "=========================================="
+          echo "DEBUG TEST COMPLETED"
+          echo "=========================================="
+        env:
+        - name: AWS_REGION
+          value: "us-east-1"
+        - name: S3_BUCKET
+          value: "spark-eks-auto-spark-data-l88pqy2k"
+        - name: SPARK_HOME
+          value: "/opt/spark"
+        - name: PYSPARK_PYTHON
+          value: "python3"
+        resources:
+          limits:
+            cpu: "1000m"
+            memory: "1Gi"
+          requests:
+            cpu: "500m"
+            memory: "512Mi"
+        volumeMounts:
+        - name: spark-script
+          mountPath: /app
+          readOnly: true
+      volumes:
+      - name: spark-script
+        configMap:
+          name: spark-job-script
+          defaultMode: 0755

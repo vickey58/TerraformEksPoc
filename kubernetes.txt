@@ -1,0 +1,379 @@
+# kubernetes.tf (FINAL FIX)
+# Fixed version with proper resource limits and timeouts
+
+# Namespace for Spark application
+resource "kubernetes_namespace" "spark" {
+  metadata {
+    name = "spark-jobs"
+    labels = {
+      name = "spark-jobs"
+    }
+  }
+
+  depends_on = [aws_eks_node_group.workers]
+}
+
+# Service Account for Spark pods
+resource "kubernetes_service_account" "spark" {
+  metadata {
+    name      = "spark-sa"
+    namespace = kubernetes_namespace.spark.metadata[0].name
+    annotations = {
+      "eks.amazonaws.com/role-arn" = aws_iam_role.eks_nodes.arn
+    }
+  }
+}
+
+# ConfigMap containing the Spark job script
+resource "kubernetes_config_map" "spark_script" {
+  metadata {
+    name      = "spark-job-script"
+    namespace = kubernetes_namespace.spark.metadata[0].name
+  }
+
+  data = {
+    "spark_job.py" = templatefile("${path.module}/scripts/spark_job.py", {
+      s3_bucket = aws_s3_bucket.spark_data.id
+    })
+  }
+}
+
+# ConfigMap for web server script
+resource "kubernetes_config_map" "web_server" {
+  metadata {
+    name      = "web-server-script"
+    namespace = kubernetes_namespace.spark.metadata[0].name
+  }
+
+  data = {
+    "web_server.py" = file("${path.module}/scripts/web_server.py")
+  }
+}
+
+# Install AWS Load Balancer Controller using Helm FIRST
+# This must be installed before the deployment
+resource "helm_release" "aws_load_balancer_controller" {
+  name       = "aws-load-balancer-controller"
+  repository = "https://aws.github.io/eks-charts"
+  chart      = "aws-load-balancer-controller"
+  namespace  = "kube-system"
+  version    = "1.6.2"
+
+  # Increase timeout for installation
+  timeout = 600
+
+  # Don't wait for all resources to be ready (prevents blocking)
+  wait             = false
+  wait_for_jobs    = false
+  cleanup_on_fail  = true
+  force_update     = false
+  create_namespace = false
+
+  set {
+    name  = "clusterName"
+    value = aws_eks_cluster.main.name
+  }
+
+  set {
+    name  = "serviceAccount.create"
+    value = "true"
+  }
+
+  set {
+    name  = "serviceAccount.name"
+    value = "aws-load-balancer-controller"
+  }
+
+  set {
+    name  = "serviceAccount.annotations.eks\\.amazonaws\\.com/role-arn"
+    value = aws_iam_role.aws_load_balancer_controller.arn
+  }
+
+  # Reduce resource requirements for t2.micro
+  set {
+    name  = "resources.limits.cpu"
+    value = "200m"
+  }
+
+  set {
+    name  = "resources.limits.memory"
+    value = "256Mi"
+  }
+
+  set {
+    name  = "resources.requests.cpu"
+    value = "100m"
+  }
+
+  set {
+    name  = "resources.requests.memory"
+    value = "128Mi"
+  }
+
+  # Set replica count to 1 for cost optimization
+  set {
+    name  = "replicaCount"
+    value = "1"
+  }
+
+  depends_on = [
+    aws_eks_node_group.workers,
+    aws_iam_role.aws_load_balancer_controller,
+    aws_iam_openid_connect_provider.eks
+  ]
+}
+
+# Add a null_resource to wait for the controller to be ready
+resource "null_resource" "wait_for_lb_controller" {
+  provisioner "local-exec" {
+    command = <<-EOT
+      echo "Waiting for AWS Load Balancer Controller to be ready..."
+      kubectl wait --for=condition=available --timeout=300s deployment/aws-load-balancer-controller -n kube-system || true
+      sleep 30
+    EOT
+  }
+
+  depends_on = [helm_release.aws_load_balancer_controller]
+}
+
+# Deployment for Spark web application
+# Deploy AFTER the load balancer controller is ready
+resource "kubernetes_deployment" "spark_app" {
+  metadata {
+    name      = "spark-app"
+    namespace = kubernetes_namespace.spark.metadata[0].name
+    labels = {
+      app = "spark-app"
+    }
+  }
+
+  # Increase timeout for deployment rollout
+  timeouts {
+    create = "10m"
+    update = "10m"
+    delete = "5m"
+  }
+
+  # Don't wait for rollout to complete (prevents timeout)
+  wait_for_rollout = false
+
+  spec {
+    replicas = 2
+
+    selector {
+      match_labels = {
+        app = "spark-app"
+      }
+    }
+
+    template {
+      metadata {
+        labels = {
+          app = "spark-app"
+        }
+      }
+
+      spec {
+        service_account_name = kubernetes_service_account.spark.metadata[0].name
+
+        # Add init container to ensure dependencies are ready
+        init_container {
+          name  = "wait-for-lb-controller"
+          image = "busybox:1.35"
+          command = ["sh", "-c", "echo 'Waiting for dependencies...' && sleep 10"]
+        }
+
+        container {
+          image             = var.spark_image
+          name              = "spark-app"
+          image_pull_policy = "IfNotPresent"
+
+          command = ["/bin/sh", "-c"]
+          args = [
+            <<-EOT
+            echo "Installing dependencies..."
+            apt-get update -qq && apt-get install -y -qq python3-pip curl > /dev/null 2>&1 && \
+            pip3 install --quiet flask boto3 && \
+            echo "Starting web server..." && \
+            python3 /app/web_server.py
+            EOT
+          ]
+
+          port {
+            container_port = 8080
+            protocol       = "TCP"
+          }
+
+          # REDUCED resource limits for t2.micro (1 vCPU, 1GB RAM)
+          resources {
+            limits = {
+              cpu    = "400m"  # Reduced from 500m
+              memory = "400Mi" # Reduced from 512Mi
+            }
+            requests = {
+              cpu    = "200m"  # Reduced from 250m
+              memory = "200Mi" # Reduced from 256Mi
+            }
+          }
+
+          env {
+            name  = "S3_BUCKET"
+            value = aws_s3_bucket.spark_data.id
+          }
+
+          env {
+            name  = "AWS_REGION"
+            value = var.aws_region
+          }
+
+          env {
+            name  = "SPARK_DRIVER_MEMORY"
+            value = var.spark_driver_memory
+          }
+
+          env {
+            name  = "SPARK_EXECUTOR_MEMORY"
+            value = var.spark_executor_memory
+          }
+
+          volume_mount {
+            name       = "spark-script"
+            mount_path = "/app/spark_job.py"
+            sub_path   = "spark_job.py"
+          }
+
+          volume_mount {
+            name       = "web-server"
+            mount_path = "/app/web_server.py"
+            sub_path   = "web_server.py"
+          }
+
+          # Adjusted probes with longer delays for slow startup
+          liveness_probe {
+            http_get {
+              path = "/health"
+              port = 8080
+            }
+            initial_delay_seconds = 120  # Increased from 60
+            period_seconds        = 30   # Increased from 10
+            timeout_seconds       = 10
+            failure_threshold     = 5
+          }
+
+          readiness_probe {
+            http_get {
+              path = "/health"
+              port = 8080
+            }
+            initial_delay_seconds = 60   # Increased from 30
+            period_seconds        = 10   # Increased from 5
+            timeout_seconds       = 5
+            failure_threshold     = 3
+          }
+        }
+
+        volume {
+          name = "spark-script"
+          config_map {
+            name = kubernetes_config_map.spark_script.metadata[0].name
+          }
+        }
+
+        volume {
+          name = "web-server"
+          config_map {
+            name = kubernetes_config_map.web_server.metadata[0].name
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    kubernetes_config_map.spark_script,
+    kubernetes_config_map.web_server,
+    null_resource.wait_for_lb_controller
+  ]
+}
+
+# Kubernetes Service exposing Spark application
+resource "kubernetes_service" "spark_app" {
+  metadata {
+    name      = "spark-app-service"
+    namespace = kubernetes_namespace.spark.metadata[0].name
+  }
+
+  spec {
+    selector = {
+      app = "spark-app"
+    }
+
+    port {
+      port        = 8080
+      target_port = 8080
+      protocol    = "TCP"
+      name        = "http"
+    }
+
+    type = "NodePort"
+  }
+
+  depends_on = [kubernetes_deployment.spark_app]
+}
+
+# Kubernetes Ingress to automatically create ALB
+# Create AFTER deployment and service are ready
+resource "kubernetes_ingress_v1" "spark_app" {
+  metadata {
+    name      = "spark-app-ingress"
+    namespace = kubernetes_namespace.spark.metadata[0].name
+    annotations = {
+      "alb.ingress.kubernetes.io/scheme"              = "internet-facing"
+      "alb.ingress.kubernetes.io/target-type"         = "ip"
+      "alb.ingress.kubernetes.io/listen-ports"        = "[{\"HTTP\": 80}]"
+      "alb.ingress.kubernetes.io/healthcheck-path"    = "/health"
+      "alb.ingress.kubernetes.io/healthcheck-interval-seconds" = "30"
+      "alb.ingress.kubernetes.io/healthcheck-timeout-seconds"  = "10"
+      "alb.ingress.kubernetes.io/healthy-threshold-count"      = "2"
+      "alb.ingress.kubernetes.io/unhealthy-threshold-count"    = "3"
+      "alb.ingress.kubernetes.io/subnets"             = join(",", module.vpc.public_subnets)
+      "alb.ingress.kubernetes.io/tags"                = "Environment=${var.environment},Project=${var.project_name}"
+    }
+  }
+
+  # Increase timeout
+  timeouts {
+    create = "15m"
+    delete = "15m"
+  }
+
+  # Don't wait for load balancer to be ready
+  wait_for_load_balancer = false
+
+  spec {
+    ingress_class_name = "alb"
+
+    rule {
+      http {
+        path {
+          path      = "/"
+          path_type = "Prefix"
+
+          backend {
+            service {
+              name = kubernetes_service.spark_app.metadata[0].name
+              port {
+                number = 8080
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    kubernetes_service.spark_app,
+    null_resource.wait_for_lb_controller
+  ]
+}
